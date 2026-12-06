@@ -1,5 +1,5 @@
 // NJB Música: guarda la app para que abra sin internet (las canciones van aparte, en el almacenamiento del iPhone).
-const CACHE = "njb-musica-v4";
+const CACHE = "njb-musica-v5";
 const FILES = ["./", "index.html", "manifest.json", "icon-180.png", "icon-192.png", "icon-512.png"];
 
 self.addEventListener("install", e => {

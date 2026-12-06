@@ -172,13 +172,14 @@ footer{color:var(--dim);font-size:12px;text-align:center;padding:12px}
 
 <section id="opts">
   <div class="card">
-    <div class="opt"><div class="t">Mantener la pantalla encendida<small>Ya no hace falta para la música (suena bloqueado). Sirve si querés ver qué está sonando</small></div><label class="sw"><input type="checkbox" id="wakeOn"><span></span></label></div>
+    <div class="opt"><div class="t">Mantener la pantalla encendida<small>Recomendado en la comida (con el cargador): con la app a la vista iOS nunca la cierra</small></div><label class="sw"><input type="checkbox" id="wakeOn"><span></span></label></div>
     <div class="opt"><div class="t">Espacio usado<small id="space">…</small></div><button class="btn small" id="persistBtn">Proteger</button></div>
   </div>
   <div class="card">
     <b>Cómo instalarla en el iPhone</b>
     <div class="hint">1) Abrí esta página en <b>Safari</b> con internet. 2) Tocá <b>Compartir</b> (el cuadrado con la flecha) → <b>Agregar a pantalla de inicio</b>. 3) Abrila desde el ícono: desde ahí funciona sin internet, con tus canciones guardadas.</div>
     <div class="hint">Para el parlante: conectá el Bluetooth en Ajustes del iPhone y dale play acá.</div>
+    <div class="hint"><b>Para que no corte nunca en la comida:</b> dejá la app <b>abierta en pantalla</b> (por ejemplo en «Luces»), con <b>«Pantalla»</b> activado y el <b>cargador enchufado</b>. iOS no cierra la app que está a la vista. Si la bloqueás también sigue sonando, pero si queda mucho rato de fondo y el iPhone necesita memoria, iOS la puede cerrar (eso pasa con cualquier página web): al volver, un toque en ▶︎ y sigue desde donde estaba.</div>
   </div>
   <div class="card">
     <button class="btn bad" id="wipe" style="width:100%">Borrar todas las canciones</button>
@@ -205,7 +206,7 @@ footer{color:var(--dim);font-size:12px;text-align:center;padding:12px}
 
 <script>
 "use strict";
-const VERSION = "1.3.0";
+const VERSION = "1.4.0";
 const $ = s => document.querySelector(s);
 const toast = (t, ms = 2600) => { const e = $("#toast"); e.textContent = t; e.style.display = "block"; clearTimeout(toast.h); toast.h = setTimeout(() => e.style.display = "none", ms); };
 $("#ver").textContent = "v" + VERSION;
@@ -462,11 +463,11 @@ function wavFrom(buf) {
 
 /* de a una canción por vez: dos procesos juntos duplicaban la memoria y el iPhone recargaba la página */
 let procChain = Promise.resolve();
-const procOrder = [];   // claves guardadas en "proc", de la más vieja a la más nueva
+const procOrder = [];  // (se guardan la que suena y las próximas)   // claves guardadas en "proc", de la más vieja a la más nueva
 async function storeProcessed(key, blob) {
   await req(tx("proc", "readwrite").put(blob, key));
   procOrder.push(key);
-  while (procOrder.length > 3) {
+  while (procOrder.length > AHEAD + 1) {
     // la más vieja que no esté sonando
     const idx = procOrder.findIndex(k => !cache.get(k) || cache.get(k) !== audio.src);
     if (idx < 0) break;
@@ -622,11 +623,20 @@ function makeOrder(start) {
   } else pos = Math.max(0, start);
 }
 const nextIndex = () => pos < order.length - 1 ? pos + 1 : (st.rep === "all" ? 0 : -1);
+const AHEAD = 3;   // canciones que se dejan preparadas por adelantado
 function prepareNext() {
-  const k = nextIndex(); if (k < 0) return;
-  const f = fx(); if (!needsFx(f)) { setTimeout(() => analyzeSong(queue[order[k]]), 8000); return; }
-  processSong(queue[order[k]], f).catch(() => {});
+  // con la pantalla bloqueada o la app de fondo no se procesa nada: es justo cuando iOS cierra las páginas que trabajan
+  if (document.visibilityState !== "visible") return;
+  const f = fx();
+  for (let a = 1; a <= AHEAD; a++) {
+    const k = pos + a < order.length ? pos + a : (st.rep === "all" ? (pos + a) % order.length : -1);
+    if (k < 0 || !queue.length) break;
+    const id = queue[order[k]];
+    if (needsFx(f)) processSong(id, f).catch(() => {});
+    else setTimeout(() => analyzeSong(id), 4000 * a);
+  }
 }
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && cur) prepareNext(); });
 async function playQueue(ids, start) {
   if (!ids.length) { toast("No hay canciones para reproducir"); return; }
   queue = ids.slice(); makeOrder(start); await loadAndPlay(true);
@@ -665,7 +675,9 @@ async function prev() {
   if (audio.currentTime > 4) { audio.currentTime = 0; return; }
   pos = pos > 0 ? pos - 1 : (st.rep === "all" ? order.length - 1 : 0); loadAndPlay(true);
 }
+let resumeAt = 0;
 async function toggle() {
+  if (cur && !audio.src) { const t = resumeAt; resumeAt = 0; await loadAndPlay(true, t); return; }   // volver donde estaba
   if (!cur) { const ids = songs.map(s => s.id); if (ids.length) playQueue(ids, st.shuf ? -1 : 0); return; }
   if (audio.paused) await audio.play(); else audio.pause();
 }
@@ -715,6 +727,25 @@ if ("mediaSession" in navigator) {
 function syncButtons() {
   $("#shuf").classList.toggle("on", st.shuf);
   $("#rep").classList.toggle("on", st.rep !== "off"); $("#rep").textContent = st.rep === "one" ? "🔂" : "🔁";
+}
+
+setInterval(() => {
+  if (cur && audio.src) save("resume", { queue, order, pos, id: cur.id, t: Math.floor(audio.currentTime) });
+}, 2000);
+function restoreResume() {
+  const r = load("resume", null);
+  if (!r || !r.queue || !songs.some(s => s.id === r.id)) return;
+  queue = r.queue.filter(id => songs.some(s => s.id === id));
+  order = r.order.filter(i => i < queue.length);
+  if (!queue.length || !order.length) return;
+  pos = Math.min(r.pos, order.length - 1);
+  cur = songs.find(s => s.id === queue[order[pos]]) || null;
+  if (!cur) return;
+  resumeAt = r.t || 0;
+  $("#now").textContent = cur.title;
+  $("#sub").textContent = `Tocá ▶︎ para seguir donde estaba (${fmt(resumeAt)})`;
+  $("#cur").textContent = fmt(resumeAt); $("#dur").textContent = fmt(cur.dur);
+  $("#seek").value = cur.dur ? resumeAt / cur.dur * 1000 : 0;
 }
 
 /* ---------------- ecualizador (pantalla) ---------------- */
@@ -853,7 +884,7 @@ document.querySelectorAll("nav button").forEach(b => b.addEventListener("click",
   songs = (await req(tx("songs").getAll())).sort((a, b) => a.title.localeCompare(b.title, "es"));
   req(tx("proc", "readwrite").clear()).catch(() => {});
   $("#vol").value = st.vol; $("#volV").textContent = st.vol + "%"; $("#wakeOn").checked = st.wake;
-  renderSongs(); renderLists(); renderEQ(); syncButtons(); setPlayIcon();
+  renderSongs(); renderLists(); renderEQ(); syncButtons(); setPlayIcon(); restoreResume();
   if (st.wake) document.addEventListener("click", () => setWake(true), { once: true });
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 })();
