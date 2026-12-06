@@ -52,7 +52,11 @@ input[type=text],input[type=search]{width:100%;padding:11px 12px;border-radius:1
 .band{display:flex;flex-direction:column;align-items:center;flex:1;min-width:0}
 .band .v{font-size:11px;color:var(--dim);height:16px}
 .band .f{font-size:11px;color:var(--dim);margin-top:4px}
-.vs{writing-mode:vertical-lr;direction:rtl;width:30px;height:160px;accent-color:var(--acc)}
+.vt{position:relative;width:30px;height:160px;touch-action:none;cursor:pointer}
+.vt::before{content:"";position:absolute;left:12px;width:6px;top:0;bottom:0;border-radius:6px;background:var(--line)}
+.vt .mid{position:absolute;left:6px;right:6px;top:50%;height:2px;background:#ffffff33}
+.vt .fill{position:absolute;left:12px;width:6px;border-radius:6px;background:var(--acc)}
+.vt .knob{position:absolute;left:3px;width:24px;height:24px;margin-top:-12px;border-radius:50%;background:#fff;box-shadow:0 1px 6px #0008}
 input[type=range]{accent-color:var(--acc)}
 .slider{width:100%}
 .presets{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
@@ -140,6 +144,7 @@ footer{color:var(--dim);font-size:12px;text-align:center;padding:12px}
     <div class="row"><b style="flex:1">Ecualizador (10 bandas)</b>
       <label class="sw"><input type="checkbox" id="eqOn"><span></span></label></div>
     <div class="hint" id="eqHint"></div>
+    <div class="hint" style="margin-top:0">Deslizá cada barra para arriba (más) o para abajo (menos). Doble toque: vuelve a 0.</div>
     <div class="eq" id="bands"></div>
     <div class="presets" id="presets"></div>
   </div>
@@ -199,7 +204,7 @@ footer{color:var(--dim);font-size:12px;text-align:center;padding:12px}
 
 <script>
 "use strict";
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 const $ = s => document.querySelector(s);
 const toast = (t, ms = 2600) => { const e = $("#toast"); e.textContent = t; e.style.display = "block"; clearTimeout(toast.h); toast.h = setTimeout(() => e.style.display = "none", ms); };
 $("#ver").textContent = "v" + VERSION;
@@ -681,8 +686,9 @@ function syncButtons() {
 /* ---------------- ecualizador (pantalla) ---------------- */
 function renderEQ() {
   $("#bands").innerHTML = FREQS.map((f, i) => `<div class="band"><div class="v" id="bv${i}">${st.gains[i] > 0 ? "+" : ""}${st.gains[i]}</div>
-    <input type="range" class="vs" min="-12" max="12" step="0.5" value="${st.gains[i]}" data-band="${i}">
+    <div class="vt" data-band="${i}"><div class="mid"></div><div class="fill"></div><div class="knob"></div></div>
     <div class="f">${f >= 1000 ? f / 1000 + "k" : f}</div></div>`).join("");
+  FREQS.forEach((_, i) => drawBand(i));
   $("#presets").innerHTML = Object.keys(PRESETS).map(p => `<button class="${st.preset === p ? "on" : ""}" data-preset="${p}">${p}</button>`).join("");
   $("#eqOn").checked = st.eqOn;
   $("#eqHint").innerHTML = st.eqOn
@@ -692,11 +698,36 @@ function renderEQ() {
   $("#pan").value = st.pan; $("#panV").textContent = Math.abs(st.pan) < 0.05 ? "centro" : (st.pan < 0 ? "izq. " : "der. ") + Math.round(Math.abs(st.pan) * 100) + "%";
   $("#limOn").checked = st.lim;
 }
-$("#bands").addEventListener("input", e => {
-  const i = +e.target.dataset.band; if (isNaN(i)) return;
-  st.gains[i] = +e.target.value; st.preset = ""; $("#bv" + i).textContent = (st.gains[i] > 0 ? "+" : "") + st.gains[i];
-  [...$("#presets").children].forEach(b => b.classList.remove("on")); save("settings", st); applyAll();
+function drawBand(i) {
+  const el = document.querySelector(`.vt[data-band="${i}"]`); if (!el) return;
+  const g = st.gains[i], y = (12 - g) / 24 * 100;   // % desde arriba
+  el.querySelector(".knob").style.top = y + "%";
+  const fill = el.querySelector(".fill");
+  fill.style.top = Math.min(y, 50) + "%"; fill.style.height = Math.abs(y - 50) + "%";
+  const v = $("#bv" + i); if (v) v.textContent = (g > 0 ? "+" : "") + g;
+}
+function setBand(i, g) {
+  st.gains[i] = Math.max(-12, Math.min(12, Math.round(g * 2) / 2)); st.preset = "";
+  drawBand(i); [...$("#presets").children].forEach(b => b.classList.remove("on"));
+}
+let dragBand = -1, lastTap = { i: -1, t: 0 };
+$("#bands").addEventListener("pointerdown", e => {
+  const el = e.target.closest(".vt"); if (!el) return;
+  e.preventDefault(); dragBand = +el.dataset.band; el.setPointerCapture(e.pointerId);
+  const now = Date.now();
+  if (lastTap.i === dragBand && now - lastTap.t < 350) { setBand(dragBand, 0); dragBand = -1; save("settings", st); applyAll(); return; }
+  lastTap = { i: dragBand, t: now };
+  moveBand(el, e);
 });
+function moveBand(el, e) {
+  const r = el.getBoundingClientRect();
+  const k = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+  setBand(dragBand, 12 - k * 24);
+}
+$("#bands").addEventListener("pointermove", e => { if (dragBand < 0) return; const el = e.target.closest(".vt") || document.querySelector(`.vt[data-band="${dragBand}"]`); moveBand(el, e); });
+const endDrag = () => { if (dragBand < 0) return; dragBand = -1; save("settings", st); applyAll(); };
+$("#bands").addEventListener("pointerup", endDrag);
+$("#bands").addEventListener("pointercancel", endDrag);
 $("#presets").addEventListener("click", e => { const p = e.target.dataset.preset; if (!p) return; st.gains = PRESETS[p].slice(); st.preset = p; save("settings", st); renderEQ(); applyAll(); });
 $("#eqOn").addEventListener("change", e => { st.eqOn = e.target.checked; save("settings", st); renderEQ(); applyAll(); });
 $("#pre").addEventListener("input", e => { st.pre = +e.target.value; save("settings", st); renderEQ(); applyAll(); });
