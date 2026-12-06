@@ -172,7 +172,7 @@ footer{color:var(--dim);font-size:12px;text-align:center;padding:12px}
 
 <section id="opts">
   <div class="card">
-    <div class="opt"><div class="t">Mantener la pantalla encendida<small>Recomendado en la comida (con el cargador): con la app a la vista iOS nunca la cierra</small></div><label class="sw"><input type="checkbox" id="wakeOn"><span></span></label></div>
+    <div class="opt"><div class="t">Mantener la pantalla encendida<small>Recomendado en la comida (con el cargador): con la app a la vista el ecualizador y las luces andan, y iOS nunca la cierra</small></div><label class="sw"><input type="checkbox" id="wakeOn"><span></span></label></div>
     <div class="opt"><div class="t">Espacio usado<small id="space">…</small></div><button class="btn small" id="persistBtn">Proteger</button></div>
   </div>
   <div class="card">
@@ -203,10 +203,11 @@ footer{color:var(--dim);font-size:12px;text-align:center;padding:12px}
 </div>
 <div class="toast" id="toast"></div>
 <audio id="audio" preload="auto" playsinline></audio>
+<audio id="audio2" preload="auto" playsinline></audio>
 
 <script>
 "use strict";
-const VERSION = "1.5.1";
+const VERSION = "2.0.0";
 const $ = s => document.querySelector(s);
 const toast = (t, ms = 2600) => { const e = $("#toast"); e.textContent = t; e.style.display = "block"; clearTimeout(toast.h); toast.h = setTimeout(() => e.style.display = "none", ms); };
 $("#ver").textContent = "v" + VERSION;
@@ -419,12 +420,16 @@ $("#plShuffle").addEventListener("click", () => { const l = lists.find(x => x.id
 $("#plRename").addEventListener("click", () => { const l = lists.find(x => x.id === openList); const n = prompt("Nuevo nombre:", l.name); if (n) { l.name = n.trim(); save("lists", lists); renderLists(); } });
 $("#plDelete").addEventListener("click", () => { const l = lists.find(x => x.id === openList); if (confirm(`¿Borrar la lista «${l.name}»? (las canciones no se borran)`)) { lists = lists.filter(x => x !== l); save("lists", lists); openList = null; $("#plView").style.display = "none"; renderLists(); } });
 
-/* ---------------- audio: ecualizado POR ADELANTADO + reproductor común del iPhone ----------------
-   El ecualizador en vivo (Web Audio) lo corta iOS al bloquear la pantalla y gasta batería todo el tiempo. Acá cada
-   canción se procesa una sola vez (2-3 s, con OfflineAudioContext: ecualizador, potencia, balance y limitador) y queda
-   un archivo listo que reproduce el <audio> normal: suena bloqueado y casi no gasta. Mientras suena una, se prepara
-   la siguiente; si no llegó a estar, suena la original (la música nunca se corta). */
-const audio = $("#audio");
+/* ---------------- audio: ecualizador EN VIVO con la app a la vista; reproductor común con el iPhone bloqueado ----------------
+   Hay dos reproductores con la misma canción:
+   - "vivo": pasa por el ecualizador (Web Audio). Se usa con la app en pantalla: los cambios se oyen al instante y anda
+     igual con mezclas de 1 h (no se procesa nada por adelantado: casi no usa memoria).
+   - "común": el reproductor normal del iPhone. Al bloquear la pantalla (o irte a otra app) la música pasa a este, en el
+     mismo punto, porque es el que iOS deja sonando bloqueado. Al volver a la app, vuelve al ecualizador.
+   Antes se procesaba cada canción entera por adelantado: tardaba, con mezclas largas no entraba en la memoria del iPhone
+   y los cambios del ecualizador no se oían. */
+const audioPlain = $("#audio"), audioLive = $("#audio2");
+let audio = audioPlain;               // el que está sonando ahora
 const FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 const PRESETS = {
   "Plano": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -436,212 +441,72 @@ const PRESETS = {
   "Rock": [4, 3, 1, -1, -1, 1, 3, 4, 4, 3],
   "Electrónica": [5, 4, 1, 0, -2, 1, 0, 2, 4, 5],
 };
-const MAX_EQ_MIN = 7;    // más largas: sin ecualizar (la memoria del iPhone no da)   // canciones más largas (mezclas de 1 h) van sin ecualizar: no entran en la memoria del iPhone
-const fx = () => st.eqOn ? { on: true, g: st.gains.slice(), pre: st.pre, pan: st.pan, lim: st.lim, vol: st.vol }
-                        : { on: false, g: Array(10).fill(0), pre: 0, pan: 0, lim: true, vol: st.vol };  // apagado: sólo la potencia
-const fxKey = f => JSON.stringify(f);
-const needsFx = f => (f.on && (f.g.some(v => v) || f.pre || Math.abs(f.pan) > 0.01)) || f.vol !== 100;
-const cache = new Map();   // "id|ajustes" -> url del archivo procesado (las últimas 3)
-const pending = new Map(); // "id|ajustes" -> promesa
-
-function wavFrom(buf) {
-  const ch = buf.numberOfChannels, len = buf.length, rate = buf.sampleRate;
-  const head = new DataView(new ArrayBuffer(44));
-  const w = (o, s) => { for (let i = 0; i < s.length; i++) head.setUint8(o + i, s.charCodeAt(i)); };
-  w(0, "RIFF"); head.setUint32(4, 36 + len * ch * 2, true); w(8, "WAVE"); w(12, "fmt ");
-  head.setUint32(16, 16, true); head.setUint16(20, 1, true); head.setUint16(22, ch, true); head.setUint32(24, rate, true);
-  head.setUint32(28, rate * ch * 2, true); head.setUint16(32, ch * 2, true); head.setUint16(34, 16, true); w(36, "data"); head.setUint32(40, len * ch * 2, true);
-  const data = []; for (let c = 0; c < ch; c++) data.push(buf.getChannelData(c));
-  const parts = [head.buffer], STEP = 65536;
-  for (let i0 = 0; i0 < len; i0 += STEP) {
-    const n = Math.min(STEP, len - i0), chunk = new Int16Array(n * ch);
-    for (let i = 0; i < n; i++) for (let c = 0; c < ch; c++) { const v = data[c][i0 + i]; chunk[i * ch + c] = v >= 1 ? 32767 : v <= -1 ? -32768 : v * (v < 0 ? 32768 : 32767); }
-    parts.push(new Blob([chunk]));
-  }
-  return new Blob(parts, { type: "audio/wav" });
-}
-
-/* de a una canción por vez: dos procesos juntos duplicaban la memoria y el iPhone recargaba la página */
-let procChain = Promise.resolve();
-const procOrder = [];  // (se guardan la que suena y las próximas)   // claves guardadas en "proc", de la más vieja a la más nueva
-async function storeProcessed(key, blob) {
-  await req(tx("proc", "readwrite").put(blob, key));
-  procOrder.push(key);
-  while (procOrder.length > AHEAD + 1) {
-    // la más vieja que no esté sonando
-    const idx = procOrder.findIndex(k => !cache.get(k) || cache.get(k) !== audio.src);
-    if (idx < 0) break;
-    const old = procOrder.splice(idx, 1)[0];
-    const u = cache.get(old);
-    if (u) URL.revokeObjectURL(u);
-    cache.delete(old);
-    await req(tx("proc", "readwrite").delete(old)).catch(() => {});
-  }
-  // se lee de vuelta: el archivo que devuelve la base está en el disco (no ocupa memoria mientras suena)
-  const disk = await req(tx("proc").get(key));
-  return URL.createObjectURL(disk || blob);
-}
-
-async function processSong(id, f) {
-  const key = id + "|" + fxKey(f);
-  if (cache.has(key)) return cache.get(key);
-  if (pending.has(key)) return pending.get(key);
-  // las largas (mezclas de 1 h) NO se abren: abrirlas para ecualizar ocupa más de 1 GB y iOS mata la página
-  if (tooLong(id)) throw new Error("muy larga");
-  const job = (procChain = procChain.catch(() => {}).then(async () => {
-    if (cache.has(key)) return cache.get(key);
-    save("procBusy", { id, t: Date.now() });
-    let blob = await req(tx("files").get(id));
-    if (!blob) throw new Error("falta el archivo");
-    // se decodifica con un contexto "fuera de línea": no toma el audio del iPhone (no compite con la reproducción ni
-    // impide que siga sonando bloqueado)
-    let ab = await blob.arrayBuffer(); blob = null;
-    const dec = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(2, 44100, 44100);
-    let src = await new Promise((ok, bad) => { const r = dec.decodeAudioData(ab, ok, bad); if (r && r.then) r.then(ok, bad); });
-    ab = null;
-    if (src.duration > MAX_EQ_MIN * 60) throw new Error("muy larga");
-    saveBeats(id, src);
-    const ch = Math.max(2, src.numberOfChannels), rate = src.sampleRate, len = src.length;
-    const SEG = 30 * rate, PRE = Math.round(1 * rate);
-    const parts = [];
-    for (let at = 0; at < len; at += SEG) {
-      const from = Math.max(0, at - PRE), to = Math.min(len, at + SEG);
-      const off = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(ch, to - from, rate);
-      const sN = off.createBufferSource(); sN.buffer = src;
-      let n = sN;
-      const pre = off.createGain(); pre.gain.value = Math.pow(10, f.pre / 20); n.connect(pre); n = pre;
-      FREQS.forEach((fr, i) => {
-        const b = off.createBiquadFilter(); b.type = i === 0 ? "lowshelf" : i === FREQS.length - 1 ? "highshelf" : "peaking";
-        b.frequency.value = fr; b.Q.value = 1.1; b.gain.value = f.g[i]; n.connect(b); n = b;
-      });
-      const vol = off.createGain(); vol.gain.value = f.vol / 100; n.connect(vol); n = vol;
-      if (off.createStereoPanner && Math.abs(f.pan) > 0.01) { const p = off.createStereoPanner(); p.pan.value = f.pan; n.connect(p); n = p; }
-      if (f.lim) {
-        const l = off.createDynamicsCompressor();
-        l.threshold.value = -2; l.knee.value = 0; l.ratio.value = 20; l.attack.value = 0.002; l.release.value = 0.2;
-        n.connect(l); n = l;
-      }
-      n.connect(off.destination);
-      sN.start(0, from / rate, (to - from) / rate);
-      let seg = await new Promise((ok, bad) => { off.oncomplete = e => ok(e.renderedBuffer); const r = off.startRendering(); if (r && r.then) r.then(ok, bad); });
-      // del pedazo se usa desde "at" (lo de antes era sólo el arranque de los filtros), y pasa a 16 bits enseguida
-      const skip = at - from, m = seg.length - skip, data = [];
-      for (let c = 0; c < ch; c++) data.push(seg.getChannelData(c));
-      const chunk = new Int16Array(m * ch);
-      for (let i = 0; i < m; i++) for (let c = 0; c < ch; c++) { const v = data[c][skip + i]; chunk[i * ch + c] = v >= 1 ? 32767 : v <= -1 ? -32768 : v * (v < 0 ? 32768 : 32767); }
-      parts.push(new Blob([chunk]));
-      seg = null;
-      await new Promise(r => setTimeout(r, 30));   // respiro: deja que el iPhone libere memoria
-    }
-    src = null;
-    const head = new DataView(new ArrayBuffer(44));
-    const w = (o, t) => { for (let i = 0; i < t.length; i++) head.setUint8(o + i, t.charCodeAt(i)); };
-    w(0, "RIFF"); head.setUint32(4, 36 + len * ch * 2, true); w(8, "WAVE"); w(12, "fmt ");
-    head.setUint32(16, 16, true); head.setUint16(20, 1, true); head.setUint16(22, ch, true); head.setUint32(24, rate, true);
-    head.setUint32(28, rate * ch * 2, true); head.setUint16(32, ch * 2, true); head.setUint16(34, 16, true); w(36, "data"); head.setUint32(40, len * ch * 2, true);
-    let wav = new Blob([head.buffer, ...parts], { type: "audio/wav" });
-    const url = await storeProcessed(key, wav); wav = null;
-    cache.set(key, url);
-    localStorage.removeItem("procBusy");
-    await new Promise(r => setTimeout(r, 2500));   // pausa entre canciones: el iPhone libera la memoria
-    return url;
-  }));
-  pending.set(key, job);
-  try { return await job; } catch (e) { localStorage.removeItem("procBusy"); throw e; } finally { pending.delete(key); }
-}
-
-/* ---------------- golpes de batería: bombo y tambores (por adelantado, una vez por canción) ----------------
-   Se mira la energía de los graves (<150 Hz, donde está el bombo) cada 11 ms; donde sube de golpe por encima de su
-   promedio cercano hay un golpe. Con las distancias entre golpes se calculan los BPM. Queda guardado en la canción. */
-function detectBeats(buf) {
-  const sr = buf.sampleRate, a = buf.getChannelData(0), b = buf.numberOfChannels > 1 ? buf.getChannelData(1) : a;
-  const hop = 512, k = Math.exp(-2 * Math.PI * 150 / sr);
-  const env = []; let lp = 0, acc = 0, n = 0;
-  for (let i = 0; i < a.length; i++) {
-    lp = k * lp + (1 - k) * (a[i] + b[i]) * 0.5; acc += lp * lp;
-    if (++n === hop) { env.push(Math.sqrt(acc / hop)); acc = 0; n = 0; }
-  }
-  const flux = env.map((v, i) => i ? Math.max(0, v - env[i - 1]) : 0);
-  const W = Math.round(0.5 * sr / hop), dt = hop / sr, beats = [];
-  let sum = 0;
-  for (let i = 0; i < Math.min(flux.length, 2 * W); i++) sum += flux[i];
-  let last = -1;
-  for (let i = 1; i < flux.length - 1; i++) {
-    const lo = i - W, hi = i + W;
-    if (hi < flux.length) sum += flux[hi];
-    if (lo - 1 >= 0) sum -= flux[lo - 1];
-    const mean = sum / (Math.min(hi, flux.length - 1) - Math.max(lo, 0) + 1);
-    const t = i * dt;
-    if (flux[i] > mean * 1.6 + 1e-4 && flux[i] >= flux[i - 1] && flux[i] >= flux[i + 1] && t - last > 0.24) {
-      beats.push(Math.round(t * 100) / 100); last = t;
-    }
-  }
-  // BPM: la distancia entre golpes más repetida (entre 70 y 180 BPM)
-  const hist = new Map();
-  for (let i = 1; i < beats.length; i++) {
-    let d = beats[i] - beats[i - 1];
-    while (d < 60 / 180) d *= 2; while (d > 60 / 70) d /= 2;
-    const key = Math.round(60 / d);
-    for (const kk of [key - 1, key, key + 1]) hist.set(kk, (hist.get(kk) || 0) + (kk === key ? 2 : 1));
-  }
-  let bpm = 0, best = 0; hist.forEach((v, kk) => { if (v > best) { best = v; bpm = kk; } });
-  return { beats, bpm };
-}
-async function saveBeats(id, buf) {
-  const s = songs.find(x => x.id === id); if (!s || s.beats) return;
+let ctx = null, preGain, filters = [], volGain, panner, limiter, analyser, graphOk = false;
+function buildGraph() {
+  if (graphOk) return true;
   try {
-    const r = detectBeats(buf); s.beats = r.beats; s.bpm = r.bpm;
-    await req(tx("songs", "readwrite").put(s));
-    if (cur && cur.id === id) beatSongChanged();
-  } catch (e) { console.warn(e); }
+    ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "playback" });
+    const src = ctx.createMediaElementSource(audioLive);
+    preGain = ctx.createGain();
+    filters = FREQS.map((f, i) => { const b = ctx.createBiquadFilter(); b.type = i === 0 ? "lowshelf" : i === FREQS.length - 1 ? "highshelf" : "peaking"; b.frequency.value = f; b.Q.value = 1.1; return b; });
+    volGain = ctx.createGain();
+    panner = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+    limiter = ctx.createDynamicsCompressor();
+    analyser = ctx.createAnalyser(); analyser.fftSize = 1024; analyser.smoothingTimeConstant = 0.2;
+    let n = src; n.connect(preGain); n = preGain;
+    filters.forEach(f => { n.connect(f); n = f; });
+    n.connect(volGain); n = volGain;
+    if (panner) { n.connect(panner); n = panner; }
+    n.connect(limiter); limiter.connect(ctx.destination);
+    limiter.connect(analyser);   // las luces escuchan lo mismo que sale por el parlante
+    graphOk = true; applyAll();
+    return true;
+  } catch (e) { console.warn(e); return false; }
 }
-/* sin ecualizador no se decodifica la canción: los golpes se analizan aparte, sin apuro */
-const analyzing = new Set();
-/* duración: la que se midió al importar; si no se pudo medir, se estima por el tamaño (WAV ~10 MB/min, MP3/M4A ~1-2 MB/min) */
-function tooLong(id) {
-  const s = songs.find(x => x.id === id); if (!s) return false;
-  const secs = s.dur || ((s.type || "").includes("wav") ? (s.size || 0) / 176400 : (s.size || 0) / 16000);
-  return secs > MAX_EQ_MIN * 60;
+function applyAll() {
+  if (!graphOk) return;
+  const t = ctx.currentTime, on = st.eqOn;
+  preGain.gain.setTargetAtTime(on ? Math.pow(10, st.pre / 20) : 1, t, 0.02);
+  filters.forEach((f, i) => f.gain.setTargetAtTime(on ? st.gains[i] : 0, t, 0.02));
+  volGain.gain.setTargetAtTime(st.vol / 100, t, 0.03);
+  if (panner) panner.pan.setTargetAtTime(on ? st.pan : 0, t, 0.02);
+  const lim = st.lim || st.vol > 100;
+  limiter.threshold.value = lim ? -2 : 0; limiter.ratio.value = lim ? 20 : 1; limiter.knee.value = 0;
+  limiter.attack.value = 0.002; limiter.release.value = 0.2;
 }
-async function analyzeSong(id) {
-  const s = songs.find(x => x.id === id); if (!s || s.beats || analyzing.has(id) || tooLong(id)) return;
-  analyzing.add(id);
-  try {
-    const blob = await req(tx("files").get(id)); if (!blob) return;
-    if (s.dur > MAX_EQ_MIN * 60) return;
-    const dec = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(2, 44100, 44100);
-    const ab = await blob.arrayBuffer();
-    const buf = await new Promise((ok, bad) => { const r = dec.decodeAudioData(ab, ok, bad); if (r && r.then) r.then(ok, bad); });
-    await saveBeats(id, buf);
-  } catch (e) { console.warn(e); } finally { analyzing.delete(id); }
-}
+const wantLive = () => document.visibilityState === "visible";
 
-let origUrl = null;
-async function originalUrl(id) {
+let srcUrl = null;
+async function setSource(id) {
   const blob = await req(tx("files").get(id));
-  if (!blob) return null;
-  if (origUrl) URL.revokeObjectURL(origUrl);
-  origUrl = URL.createObjectURL(blob);
-  return origUrl;
+  if (!blob) return false;
+  if (srcUrl) URL.revokeObjectURL(srcUrl);
+  srcUrl = URL.createObjectURL(blob);   // el archivo está en el disco del iPhone: no ocupa memoria
+  audioPlain.src = srcUrl; audioLive.src = srcUrl;
+  return true;
 }
-
-/* la canción que toca: ecualizada si hace falta (si no está lista y no se puede esperar, la original) */
-async function urlFor(id, canWait) {
-  const f = fx();
-  if (!needsFx(f)) return { url: await originalUrl(id), eq: false };
-  const key = id + "|" + fxKey(f);
-  if (cache.has(key)) return { url: cache.get(key), eq: true };
-  // no se espera nunca: arranca al instante con la original y, si la app está a la vista, se ecualiza y se pasa sola
-  // a la versión ecualizada en el mismo punto (applyAll). Bloqueada no se procesa nada.
-  if (document.visibilityState === "visible") {
-    processSong(id, f).then(() => { if (cur && cur.id === id && !curEq) applyAll(); })
-      .catch(e => { if (e && e.message === "muy larga") toast("Canción muy larga: suena sin ecualizar"); });
-  }
-  return { url: await originalUrl(id), eq: false };
+/* pasar de un reproductor al otro en el mismo punto (sin cortar) */
+async function switchTo(target) {
+  if (target === audio || !srcUrl) return;
+  const from = audio, t = from.currentTime, playing = !from.paused;
+  if (target === audioLive && !buildGraph()) return;
+  if (target === audioLive && ctx.state !== "running") { try { await ctx.resume(); } catch {} }
+  try { target.currentTime = t; } catch {}
+  audio = target;
+  if (playing) {
+    try { await target.play(); from.pause(); }
+    catch { audio = from; }   // si iOS no dejó arrancar el otro, sigue el que estaba (la música no se corta)
+  } else from.pause();
+  setPlayIcon();
 }
+document.addEventListener("visibilitychange", () => {
+  if (!cur) return;
+  switchTo(wantLive() ? audioLive : audioPlain);
+});
+window.addEventListener("pagehide", () => { if (cur) switchTo(audioPlain); });
 
 /* ---------------- cola de reproducción ---------------- */
-let queue = [], order = [], pos = -1, cur = null, curEq = false;
+let queue = [], order = [], pos = -1, cur = null;
 function makeOrder(start) {
   order = queue.map((_, i) => i);
   if (st.shuf) {
@@ -651,43 +516,28 @@ function makeOrder(start) {
   } else pos = Math.max(0, start);
 }
 const nextIndex = () => pos < order.length - 1 ? pos + 1 : (st.rep === "all" ? 0 : -1);
-let aheadTimer = null;
-const AHEAD = 1;   // canciones que se dejan preparadas por adelantado
-function prepareNext() {
-  // con la pantalla bloqueada o la app de fondo no se procesa nada: es justo cuando iOS cierra las páginas que trabajan
-  if (document.visibilityState !== "visible") return;
-  const f = fx();
-  for (let a = 1; a <= AHEAD; a++) {
-    const k = pos + a < order.length ? pos + a : (st.rep === "all" ? (pos + a) % order.length : -1);
-    if (k < 0 || !queue.length) break;
-    const id = queue[order[k]];
-    if (needsFx(f)) processSong(id, f).catch(() => {});
-    else setTimeout(() => analyzeSong(id), 4000 * a);
-  }
-}
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && cur) prepareNext(); });
 async function playQueue(ids, start) {
   if (!ids.length) { toast("No hay canciones para reproducir"); return; }
-  queue = ids.slice(); makeOrder(start); await loadAndPlay(true);
+  queue = ids.slice(); makeOrder(start); await loadAndPlay(0);
 }
-async function loadAndPlay(canWait, at = 0) {
+async function loadAndPlay(at = 0) {
   const id = queue[order[pos]]; const s = songs.find(x => x.id === id); if (!s) return;
   cur = s;
   $("#now").textContent = s.title;
-  const { url, eq } = await urlFor(id, canWait);
-  if (!url) { toast("Falta el archivo de " + s.title); return next(true); }
-  curEq = eq;
-  audio.src = url;
+  if (!await setSource(id)) { toast("Falta el archivo de " + s.title); return next(true); }
+  const live = wantLive() && buildGraph();
+  if (live && ctx.state !== "running") { try { await ctx.resume(); } catch {} }
+  const other = live ? audioPlain : audioLive;
+  other.pause();
+  audio = live ? audioLive : audioPlain;
   if (at) { try { audio.currentTime = at; } catch {} }
-  $("#sub").textContent = (s.artist || "—") + ` · ${pos + 1} de ${queue.length}` + (eq ? " · ecualizada" : "");
+  $("#sub").textContent = (s.artist || "—") + ` · ${pos + 1} de ${queue.length}`;
   if ("mediaSession" in navigator) {
     navigator.mediaSession.metadata = new MediaMetadata({ title: s.title, artist: s.artist || "", album: "NJB Música", artwork: [{ src: "icon-512.png", sizes: "512x512", type: "image/png" }] });
   }
   try { await audio.play(); } catch (e) { toast("Tocá ▶︎ para empezar"); }
   renderSongs(); if (openList) renderListView();
-  clearTimeout(aheadTimer); aheadTimer = setTimeout(prepareNext, 15000);
   beatSongChanged();
-  if (!s.beats) setTimeout(() => analyzeSong(s.id), 1500);
 }
 async function next(auto) {
   if (!queue.length) return;
@@ -696,60 +546,41 @@ async function next(auto) {
   if (k < 0) { setPlayIcon(); return; }
   if (k === 0 && st.shuf && pos === order.length - 1) makeOrder(-1);
   pos = k;
-  // al terminar sola (puede estar bloqueado): no se espera, si la siguiente no está lista suena la original
-  loadAndPlay(!auto);
+  loadAndPlay(0);
 }
 async function prev() {
   if (!queue.length) return;
   if (audio.currentTime > 4) { audio.currentTime = 0; return; }
-  pos = pos > 0 ? pos - 1 : (st.rep === "all" ? order.length - 1 : 0); loadAndPlay(true);
+  pos = pos > 0 ? pos - 1 : (st.rep === "all" ? order.length - 1 : 0); loadAndPlay(0);
 }
 let resumeAt = 0;
 async function toggle() {
-  if (cur && !audio.src) { const t = resumeAt; resumeAt = 0; await loadAndPlay(true, t); return; }   // volver donde estaba
+  if (cur && !srcUrl) { const t = resumeAt; resumeAt = 0; await loadAndPlay(t); return; }   // volver donde estaba
   if (!cur) { const ids = songs.map(s => s.id); if (ids.length) playQueue(ids, st.shuf ? -1 : 0); return; }
+  if (audio === audioLive && ctx && ctx.state !== "running") { try { await ctx.resume(); } catch {} }
   if (audio.paused) await audio.play(); else audio.pause();
 }
-/* cambiaste el ecualizador mientras suena: se vuelve a preparar la actual y sigue desde el mismo punto */
-let rerenderTimer = null;
-function applyAll() {
-  clearTimeout(rerenderTimer);
-  if (!cur) return;
-  rerenderTimer = setTimeout(async () => {
-    if (document.visibilityState !== "visible") return;
-    const f = fx(), id = cur.id, wasPaused = audio.paused;
-    if (!needsFx(f) && !curEq) return;
-    $("#sub").textContent = "Aplicando el ecualizador…";
-    let url;
-    try { url = needsFx(f) ? await processSong(id, f) : await originalUrl(id); } catch { url = null; }
-    if (!url || !cur || cur.id !== id) return;
-    const t = audio.currentTime;
-    audio.src = url;
-    try { audio.currentTime = t; } catch {}
-    curEq = needsFx(f);
-    if (!wasPaused) { try { await audio.play(); } catch {} }
-    $("#sub").textContent = (cur.artist || "—") + ` · ${pos + 1} de ${queue.length}` + (curEq ? " · ecualizada" : "");
-    prepareNext();
-  }, 900);
-}
 const setPlayIcon = () => { $("#play").textContent = audio.paused ? "▶︎" : "⏸"; };
-audio.addEventListener("play", setPlayIcon); audio.addEventListener("pause", setPlayIcon);
-audio.addEventListener("ended", () => next(true));
-audio.addEventListener("timeupdate", () => {
-  if (seeking) return;
-  $("#cur").textContent = fmt(audio.currentTime); $("#dur").textContent = fmt(audio.duration);
-  $("#seek").value = audio.duration ? audio.currentTime / audio.duration * 1000 : 0;
-});
+for (const el of [audioPlain, audioLive]) {
+  // sólo cuenta lo que hace el reproductor que está sonando (el otro está en pausa esperando)
+  el.addEventListener("play", e => { if (e.target === audio) setPlayIcon(); });
+  el.addEventListener("pause", e => { if (e.target === audio) setPlayIcon(); });
+  el.addEventListener("ended", e => { if (e.target === audio) next(true); });
+  el.addEventListener("timeupdate", e => {
+    if (e.target !== audio || seeking) return;
+    $("#cur").textContent = fmt(audio.currentTime); $("#dur").textContent = fmt(audio.duration);
+    $("#seek").value = audio.duration ? audio.currentTime / audio.duration * 1000 : 0;
+  });
+}
 let seeking = false;
 $("#seek").addEventListener("input", () => { seeking = true; $("#cur").textContent = fmt($("#seek").value / 1000 * (audio.duration || 0)); });
 $("#seek").addEventListener("change", () => { if (audio.duration) audio.currentTime = $("#seek").value / 1000 * audio.duration; seeking = false; });
 $("#play").addEventListener("click", toggle);
 $("#next").addEventListener("click", () => next(false));
 $("#prev").addEventListener("click", prev);
-$("#shuf").addEventListener("click", () => { st.shuf = !st.shuf; save("settings", st); syncButtons(); if (queue.length) { const c = order[pos]; makeOrder(c); prepareNext(); } toast(st.shuf ? "Mezclado" : "En orden"); });
+$("#shuf").addEventListener("click", () => { st.shuf = !st.shuf; save("settings", st); syncButtons(); if (queue.length) { const c = order[pos]; makeOrder(c); } toast(st.shuf ? "Mezclado" : "En orden"); });
 $("#rep").addEventListener("click", () => { st.rep = st.rep === "all" ? "one" : st.rep === "one" ? "off" : "all"; save("settings", st); syncButtons(); toast({ all: "Repetir todo", one: "Repetir esta", off: "Sin repetir" }[st.rep]); });
-$("#vol").addEventListener("input", e => { st.vol = +e.target.value; $("#volV").textContent = st.vol + "%"; save("settings", st); });
-$("#vol").addEventListener("change", () => { applyAll(); });
+$("#vol").addEventListener("input", e => { st.vol = +e.target.value; $("#volV").textContent = st.vol + "%"; save("settings", st); applyAll(); });
 if ("mediaSession" in navigator) {
   navigator.mediaSession.setActionHandler("play", toggle); navigator.mediaSession.setActionHandler("pause", toggle);
   navigator.mediaSession.setActionHandler("nexttrack", () => next(false)); navigator.mediaSession.setActionHandler("previoustrack", prev);
@@ -760,7 +591,7 @@ function syncButtons() {
 }
 
 setInterval(() => {
-  if (cur && audio.src) save("resume", { queue, order, pos, id: cur.id, t: Math.floor(audio.currentTime) });
+  if (cur && srcUrl) save("resume", { queue, order, pos, id: cur.id, t: Math.floor(audio.currentTime) });
 }, 2000);
 function restoreResume() {
   const r = load("resume", null);
@@ -787,7 +618,7 @@ function renderEQ() {
   $("#presets").innerHTML = Object.keys(PRESETS).map(p => `<button class="${st.preset === p ? "on" : ""}" data-preset="${p}">${p}</button>`).join("");
   $("#eqOn").checked = st.eqOn;
   $("#eqHint").innerHTML = st.eqOn
-    ? "Activado. Cada canción se ecualiza por adelantado (2-3 s): después suena con el iPhone <b>bloqueado</b> y casi sin gastar batería. Si lo cambiás mientras suena, se aplica en un par de segundos."
+    ? "Activado y <b>en vivo</b>: lo que movés se oye al instante, también en mezclas de 1 h. Funciona con la app en pantalla; si bloqueás el iPhone la música sigue (sin ecualizar) y al volver se ecualiza de nuevo."
     : "Apagado: suenan los archivos tal cual.";
   $("#pre").value = st.pre; $("#preV").textContent = (st.pre > 0 ? "+" : "") + st.pre + " dB";
   $("#pan").value = st.pan; $("#panV").textContent = Math.abs(st.pan) < 0.05 ? "centro" : (st.pan < 0 ? "izq. " : "der. ") + Math.round(Math.abs(st.pan) * 100) + "%";
@@ -833,29 +664,45 @@ $("#pre").addEventListener("input", e => { st.pre = +e.target.value; save("setti
 $("#pan").addEventListener("input", e => { st.pan = +e.target.value; save("settings", st); renderEQ(); applyAll(); });
 $("#limOn").addEventListener("change", e => { st.lim = e.target.checked; save("settings", st); applyAll(); });
 
-/* ---------------- luces al ritmo ---------------- */
+/* ---------------- luces al ritmo (escuchan la música en vivo) ----------------
+   Se mira la energía de los graves (bombo, < 150 Hz) que sale por el parlante; cuando sube de golpe por encima de su
+   promedio de los últimos segundos, hay un golpe. Con la distancia entre golpes se calculan los BPM. Funciona con
+   cualquier canción (también mezclas de 1 h) y sólo trabaja con esta pantalla abierta. */
 const PALETTE = ["#4f8cff", "#ff4f9a", "#36c98a", "#ffb02e", "#7a5cff", "#ff5d3a", "#2ee6ff", "#e6ff2e"];
-let lightMode = load("lightMode", "colores"), beatIdx = 0, lastT = 0, glow = 0, colorI = 0, rafOn = false;
+let lightMode = load("lightMode", "colores"), glow = 0, colorI = 0, rafOn = false;
+let bins = null, avg = 0, prevE = 0, lastBeat = 0, gaps = [], hits = 0;
 function beatSongChanged() {
-  beatIdx = 0; lastT = 0;
-  const b = cur && cur.beats;
+  gaps = []; hits = 0; avg = 0;
   $("#bpm").textContent = cur && cur.bpm ? cur.bpm + " BPM" : "— BPM";
-  $("#beatInfo").textContent = !cur ? "Poné una canción" : b ? `${b.length} golpes detectados en «${cur.title}»` : "Detectando los golpes de esta canción…";
+  $("#beatInfo").textContent = !cur ? "Poné una canción" : "Escuchando los golpes de «" + cur.title + "»…";
 }
-function firstBeatAfter(arr, t) { let lo = 0, hi = arr.length; while (lo < hi) { const m = (lo + hi) >> 1; arr[m] <= t ? lo = m + 1 : hi = m; } return lo; }
-function frame() {
+function frame(now) {
   if (!rafOn) return;
-  const t = audio.currentTime, b = cur && cur.beats;
-  if (b && b.length) {
-    if (t < lastT || t - lastT > 1) beatIdx = firstBeatAfter(b, t);   // adelantaste o cambió la canción
-    let hit = false;
-    while (beatIdx < b.length && b[beatIdx] <= t + 0.03) { beatIdx++; hit = true; }   // 30 ms antes: el ojo lo ve justo
-    if (hit && !audio.paused) { glow = 1; colorI = (colorI + 1) % PALETTE.length; }
+  if (analyser && audio === audioLive && !audio.paused) {
+    if (!bins) bins = new Uint8Array(analyser.frequencyBinCount);
+    analyser.getByteFrequencyData(bins);
+    const hz = ctx.sampleRate / analyser.fftSize, top = Math.max(2, Math.round(150 / hz));
+    let e = 0; for (let i = 1; i <= top; i++) e += bins[i]; e /= top;
+    avg = avg ? avg * 0.985 + e * 0.015 : e;
+    if (e > avg * 1.25 + 6 && e > prevE && now - lastBeat > 260) {
+      if (lastBeat) {
+        let d = (now - lastBeat) / 1000;
+        if (d < 1.5) { while (d < 60 / 180) d *= 2; while (d > 60 / 70) d /= 2; gaps.push(60 / d); if (gaps.length > 24) gaps.shift(); }
+      }
+      lastBeat = now; hits++; glow = 1; colorI = (colorI + 1) % PALETTE.length;
+      if (gaps.length >= 6) {
+        const sorted = gaps.slice().sort((a, b) => a - b), bpm = Math.round(sorted[sorted.length >> 1]);
+        $("#bpm").textContent = bpm + " BPM";
+        if (cur && cur.bpm !== bpm && hits % 16 === 0) { cur.bpm = bpm; req(tx("songs", "readwrite").put(cur)).catch(() => {}); }
+      }
+      $("#beatInfo").textContent = `${hits} golpes en «${cur ? cur.title : ""}»`;
+    }
+    prevE = e;
+  } else if (audio === audioPlain && !audio.paused) {
+    $("#beatInfo").textContent = "Las luces escuchan con la app abierta";
   }
-  lastT = t;
-  glow *= audio.paused ? 0.9 : 0.88;
-  const c = PALETTE[colorI];
-  const stage = $("#stage"), orb = $("#orb");
+  glow *= audio.paused ? 0.9 : 0.86;
+  const c = PALETTE[colorI], stage = $("#stage"), orb = $("#orb");
   orb.style.setProperty("--c1", c);
   orb.style.transform = `scale(${0.55 + glow * 0.6})`;
   orb.style.opacity = 0.35 + glow * 0.65;
@@ -912,14 +759,8 @@ document.querySelectorAll("nav button").forEach(b => b.addEventListener("click",
 (async () => {
   await openDB();
   songs = (await req(tx("songs").getAll())).sort((a, b) => a.title.localeCompare(b.title, "es"));
-  req(tx("proc", "readwrite").clear()).catch(() => {});
-  const busy = load("procBusy", null);
-  if (busy && Date.now() - busy.t < 15 * 60 * 1000) {
-    // la página se cortó mientras ecualizaba (el iPhone se quedó sin memoria): se apaga para que no vuelva a pasar
-    localStorage.removeItem("procBusy");
-    st.eqOn = false; st.vol = 100; save("settings", st);
-    setTimeout(() => alert("El iPhone se quedó sin memoria al ecualizar y cortó la página. Apagué el ecualizador para que la música no se corte: suena igual, sin ecualizar. Podés volver a prenderlo en «Ecualizador» (con canciones más cortas anda mejor)."), 600);
-  }
+  try { req(tx("proc", "readwrite").clear()).catch(() => {}); } catch {}
+  localStorage.removeItem("procBusy");
   $("#vol").value = st.vol; $("#volV").textContent = st.vol + "%"; $("#wakeOn").checked = st.wake;
   renderSongs(); renderLists(); renderEQ(); syncButtons(); setPlayIcon(); restoreResume();
   if (st.wake) document.addEventListener("click", () => setWake(true), { once: true });
