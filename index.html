@@ -52,7 +52,8 @@ input[type=text],input[type=search]{width:100%;padding:11px 12px;border-radius:1
 .band{display:flex;flex-direction:column;align-items:center;flex:1;min-width:0}
 .band .v{font-size:11px;color:var(--dim);height:16px}
 .band .f{font-size:11px;color:var(--dim);margin-top:4px}
-.vt{position:relative;width:30px;height:160px;touch-action:none;cursor:pointer}
+.band{touch-action:none;cursor:pointer}
+.vt{position:relative;width:30px;height:160px;touch-action:none;cursor:pointer;pointer-events:none}
 .vt::before{content:"";position:absolute;left:12px;width:6px;top:0;bottom:0;border-radius:6px;background:var(--line)}
 .vt .mid{position:absolute;left:6px;right:6px;top:50%;height:2px;background:#ffffff33}
 .vt .fill{position:absolute;left:12px;width:6px;border-radius:6px;background:var(--acc)}
@@ -204,7 +205,7 @@ footer{color:var(--dim);font-size:12px;text-align:center;padding:12px}
 
 <script>
 "use strict";
-const VERSION = "1.2.0";
+const VERSION = "1.3.0";
 const $ = s => document.querySelector(s);
 const toast = (t, ms = 2600) => { const e = $("#toast"); e.textContent = t; e.style.display = "block"; clearTimeout(toast.h); toast.h = setTimeout(() => e.style.display = "none", ms); };
 $("#ver").textContent = "v" + VERSION;
@@ -213,8 +214,13 @@ $("#ver").textContent = "v" + VERSION;
 let db;
 function openDB() {
   return new Promise((ok, bad) => {
-    const r = indexedDB.open("njb-musica", 1);
-    r.onupgradeneeded = () => { const d = r.result; d.createObjectStore("files"); d.createObjectStore("songs", { keyPath: "id" }); };
+    const r = indexedDB.open("njb-musica", 2);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      if (!d.objectStoreNames.contains("files")) d.createObjectStore("files");
+      if (!d.objectStoreNames.contains("songs")) d.createObjectStore("songs", { keyPath: "id" });
+      if (!d.objectStoreNames.contains("proc")) d.createObjectStore("proc");   // canciones ya ecualizadas (las últimas 3)
+    };
     r.onsuccess = () => { db = r.result; ok(); };
     r.onerror = () => bad(r.error);
   });
@@ -429,7 +435,7 @@ const PRESETS = {
   "Rock": [4, 3, 1, -1, -1, 1, 3, 4, 4, 3],
   "Electrónica": [5, 4, 1, 0, -2, 1, 0, 2, 4, 5],
 };
-const MAX_EQ_MIN = 20;   // canciones más largas (mezclas de 1 h) van sin ecualizar: no entran en la memoria del iPhone
+const MAX_EQ_MIN = 12;   // canciones más largas (mezclas de 1 h) van sin ecualizar: no entran en la memoria del iPhone
 const fx = () => st.eqOn ? { on: true, g: st.gains.slice(), pre: st.pre, pan: st.pan, lim: st.lim, vol: st.vol }
                         : { on: false, g: Array(10).fill(0), pre: 0, pan: 0, lim: true, vol: st.vol };  // apagado: sólo la potencia
 const fxKey = f => JSON.stringify(f);
@@ -439,29 +445,56 @@ const pending = new Map(); // "id|ajustes" -> promesa
 
 function wavFrom(buf) {
   const ch = buf.numberOfChannels, len = buf.length, rate = buf.sampleRate;
-  const out = new DataView(new ArrayBuffer(44 + len * ch * 2));
-  const w = (o, s) => { for (let i = 0; i < s.length; i++) out.setUint8(o + i, s.charCodeAt(i)); };
-  w(0, "RIFF"); out.setUint32(4, 36 + len * ch * 2, true); w(8, "WAVE"); w(12, "fmt ");
-  out.setUint32(16, 16, true); out.setUint16(20, 1, true); out.setUint16(22, ch, true); out.setUint32(24, rate, true);
-  out.setUint32(28, rate * ch * 2, true); out.setUint16(32, ch * 2, true); out.setUint16(34, 16, true); w(36, "data"); out.setUint32(40, len * ch * 2, true);
+  const head = new DataView(new ArrayBuffer(44));
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) head.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, "RIFF"); head.setUint32(4, 36 + len * ch * 2, true); w(8, "WAVE"); w(12, "fmt ");
+  head.setUint32(16, 16, true); head.setUint16(20, 1, true); head.setUint16(22, ch, true); head.setUint32(24, rate, true);
+  head.setUint32(28, rate * ch * 2, true); head.setUint16(32, ch * 2, true); head.setUint16(34, 16, true); w(36, "data"); head.setUint32(40, len * ch * 2, true);
   const data = []; for (let c = 0; c < ch; c++) data.push(buf.getChannelData(c));
-  let o = 44;
-  for (let i = 0; i < len; i++) for (let c = 0; c < ch; c++) { const v = Math.max(-1, Math.min(1, data[c][i])); out.setInt16(o, v < 0 ? v * 0x8000 : v * 0x7fff, true); o += 2; }
-  return new Blob([out], { type: "audio/wav" });
+  const parts = [head.buffer], STEP = 65536;
+  for (let i0 = 0; i0 < len; i0 += STEP) {
+    const n = Math.min(STEP, len - i0), chunk = new Int16Array(n * ch);
+    for (let i = 0; i < n; i++) for (let c = 0; c < ch; c++) { const v = data[c][i0 + i]; chunk[i * ch + c] = v >= 1 ? 32767 : v <= -1 ? -32768 : v * (v < 0 ? 32768 : 32767); }
+    parts.push(new Blob([chunk]));
+  }
+  return new Blob(parts, { type: "audio/wav" });
+}
+
+/* de a una canción por vez: dos procesos juntos duplicaban la memoria y el iPhone recargaba la página */
+let procChain = Promise.resolve();
+const procOrder = [];   // claves guardadas en "proc", de la más vieja a la más nueva
+async function storeProcessed(key, blob) {
+  await req(tx("proc", "readwrite").put(blob, key));
+  procOrder.push(key);
+  while (procOrder.length > 3) {
+    // la más vieja que no esté sonando
+    const idx = procOrder.findIndex(k => !cache.get(k) || cache.get(k) !== audio.src);
+    if (idx < 0) break;
+    const old = procOrder.splice(idx, 1)[0];
+    const u = cache.get(old);
+    if (u) URL.revokeObjectURL(u);
+    cache.delete(old);
+    await req(tx("proc", "readwrite").delete(old)).catch(() => {});
+  }
+  // se lee de vuelta: el archivo que devuelve la base está en el disco (no ocupa memoria mientras suena)
+  const disk = await req(tx("proc").get(key));
+  return URL.createObjectURL(disk || blob);
 }
 
 async function processSong(id, f) {
   const key = id + "|" + fxKey(f);
   if (cache.has(key)) return cache.get(key);
   if (pending.has(key)) return pending.get(key);
-  const job = (async () => {
-    const blob = await req(tx("files").get(id));
+  const job = (procChain = procChain.catch(() => {}).then(async () => {
+    if (cache.has(key)) return cache.get(key);
+    let blob = await req(tx("files").get(id));
     if (!blob) throw new Error("falta el archivo");
     // se decodifica con un contexto "fuera de línea": no toma el audio del iPhone (no compite con la reproducción ni
     // impide que siga sonando bloqueado)
-    const ab = await blob.arrayBuffer();
+    let ab = await blob.arrayBuffer(); blob = null;
     const dec = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(2, 44100, 44100);
-    const src = await new Promise((ok, bad) => { const r = dec.decodeAudioData(ab, ok, bad); if (r && r.then) r.then(ok, bad); });
+    let src = await new Promise((ok, bad) => { const r = dec.decodeAudioData(ab, ok, bad); if (r && r.then) r.then(ok, bad); });
+    ab = null;
     if (src.duration > MAX_EQ_MIN * 60) throw new Error("muy larga");
     saveBeats(id, src);
     const ch = Math.max(2, src.numberOfChannels);
@@ -482,12 +515,13 @@ async function processSong(id, f) {
     }
     n.connect(off.destination);
     s.start(0);
-    const rendered = await new Promise((ok, bad) => { off.oncomplete = e => ok(e.renderedBuffer); const r = off.startRendering(); if (r && r.then) r.then(ok, bad); });
-    const url = URL.createObjectURL(wavFrom(rendered));
+    let rendered = await new Promise((ok, bad) => { off.oncomplete = e => ok(e.renderedBuffer); const r = off.startRendering(); if (r && r.then) r.then(ok, bad); });
+    src = null;
+    let wav = wavFrom(rendered); rendered = null;
+    const url = await storeProcessed(key, wav); wav = null;
     cache.set(key, url);
-    while (cache.size > 3) { const [k, u] = cache.entries().next().value; if (u !== audio.src) { URL.revokeObjectURL(u); } cache.delete(k); }
     return url;
-  })();
+  }));
   pending.set(key, job);
   try { return await job; } finally { pending.delete(key); }
 }
@@ -685,7 +719,7 @@ function syncButtons() {
 
 /* ---------------- ecualizador (pantalla) ---------------- */
 function renderEQ() {
-  $("#bands").innerHTML = FREQS.map((f, i) => `<div class="band"><div class="v" id="bv${i}">${st.gains[i] > 0 ? "+" : ""}${st.gains[i]}</div>
+  $("#bands").innerHTML = FREQS.map((f, i) => `<div class="band" data-col="${i}"><div class="v" id="bv${i}">${st.gains[i] > 0 ? "+" : ""}${st.gains[i]}</div>
     <div class="vt" data-band="${i}"><div class="mid"></div><div class="fill"></div><div class="knob"></div></div>
     <div class="f">${f >= 1000 ? f / 1000 + "k" : f}</div></div>`).join("");
   FREQS.forEach((_, i) => drawBand(i));
@@ -710,21 +744,25 @@ function setBand(i, g) {
   st.gains[i] = Math.max(-12, Math.min(12, Math.round(g * 2) / 2)); st.preset = "";
   drawBand(i); [...$("#presets").children].forEach(b => b.classList.remove("on"));
 }
-let dragBand = -1, lastTap = { i: -1, t: 0 };
+let dragBand = -1, lastTap = { i: -1, t: 0, y: 0 };
 $("#bands").addEventListener("pointerdown", e => {
-  const el = e.target.closest(".vt"); if (!el) return;
-  e.preventDefault(); dragBand = +el.dataset.band; el.setPointerCapture(e.pointerId);
+  const col = e.target.closest(".band"); if (!col) return;
+  e.preventDefault(); dragBand = +col.dataset.col;
+  try { col.setPointerCapture(e.pointerId); } catch {}
   const now = Date.now();
-  if (lastTap.i === dragBand && now - lastTap.t < 350) { setBand(dragBand, 0); dragBand = -1; save("settings", st); applyAll(); return; }
-  lastTap = { i: dragBand, t: now };
-  moveBand(el, e);
+  if (lastTap.i === dragBand && now - lastTap.t < 350 && Math.abs(e.clientY - lastTap.y) < 14) {
+    setBand(dragBand, 0); dragBand = -1; lastTap = { i: -1, t: 0, y: 0 }; save("settings", st); applyAll(); return;
+  }
+  lastTap = { i: dragBand, t: now, y: e.clientY };
+  moveBand(e);   // salta directo al punto tocado
 });
-function moveBand(el, e) {
+function moveBand(e) {
+  const el = document.querySelector(`.vt[data-band="${dragBand}"]`); if (!el) return;
   const r = el.getBoundingClientRect();
   const k = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
   setBand(dragBand, 12 - k * 24);
 }
-$("#bands").addEventListener("pointermove", e => { if (dragBand < 0) return; const el = e.target.closest(".vt") || document.querySelector(`.vt[data-band="${dragBand}"]`); moveBand(el, e); });
+$("#bands").addEventListener("pointermove", e => { if (dragBand >= 0) moveBand(e); });
 const endDrag = () => { if (dragBand < 0) return; dragBand = -1; save("settings", st); applyAll(); };
 $("#bands").addEventListener("pointerup", endDrag);
 $("#bands").addEventListener("pointercancel", endDrag);
@@ -813,6 +851,7 @@ document.querySelectorAll("nav button").forEach(b => b.addEventListener("click",
 (async () => {
   await openDB();
   songs = (await req(tx("songs").getAll())).sort((a, b) => a.title.localeCompare(b.title, "es"));
+  req(tx("proc", "readwrite").clear()).catch(() => {});
   $("#vol").value = st.vol; $("#volV").textContent = st.vol + "%"; $("#wakeOn").checked = st.wake;
   renderSongs(); renderLists(); renderEQ(); syncButtons(); setPlayIcon();
   if (st.wake) document.addEventListener("click", () => setWake(true), { once: true });
