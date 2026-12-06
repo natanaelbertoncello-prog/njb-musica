@@ -206,7 +206,7 @@ footer{color:var(--dim);font-size:12px;text-align:center;padding:12px}
 
 <script>
 "use strict";
-const VERSION = "1.5.0";
+const VERSION = "1.5.1";
 const $ = s => document.querySelector(s);
 const toast = (t, ms = 2600) => { const e = $("#toast"); e.textContent = t; e.style.display = "block"; clearTimeout(toast.h); toast.h = setTimeout(() => e.style.display = "none", ms); };
 $("#ver").textContent = "v" + VERSION;
@@ -486,6 +486,8 @@ async function processSong(id, f) {
   const key = id + "|" + fxKey(f);
   if (cache.has(key)) return cache.get(key);
   if (pending.has(key)) return pending.get(key);
+  // las largas (mezclas de 1 h) NO se abren: abrirlas para ecualizar ocupa más de 1 GB y iOS mata la página
+  if (tooLong(id)) throw new Error("muy larga");
   const job = (procChain = procChain.catch(() => {}).then(async () => {
     if (cache.has(key)) return cache.get(key);
     save("procBusy", { id, t: Date.now() });
@@ -595,8 +597,14 @@ async function saveBeats(id, buf) {
 }
 /* sin ecualizador no se decodifica la canción: los golpes se analizan aparte, sin apuro */
 const analyzing = new Set();
+/* duración: la que se midió al importar; si no se pudo medir, se estima por el tamaño (WAV ~10 MB/min, MP3/M4A ~1-2 MB/min) */
+function tooLong(id) {
+  const s = songs.find(x => x.id === id); if (!s) return false;
+  const secs = s.dur || ((s.type || "").includes("wav") ? (s.size || 0) / 176400 : (s.size || 0) / 16000);
+  return secs > MAX_EQ_MIN * 60;
+}
 async function analyzeSong(id) {
-  const s = songs.find(x => x.id === id); if (!s || s.beats || analyzing.has(id)) return;
+  const s = songs.find(x => x.id === id); if (!s || s.beats || analyzing.has(id) || tooLong(id)) return;
   analyzing.add(id);
   try {
     const blob = await req(tx("files").get(id)); if (!blob) return;
